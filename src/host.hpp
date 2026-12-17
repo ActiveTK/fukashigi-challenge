@@ -5,6 +5,7 @@
 #include <chrono>
 #include <ctime>
 #include <map>
+#include <set>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -415,6 +416,9 @@ struct Options {
   int r32 = -1;
   bool info = false;
   std::vector<std::string> crt_files;
+  std::vector<std::string> crt_checks;
+  std::vector<std::string> crt_assumes;
+  std::string crt_bound;
   std::vector<std::string> resume_files;
   std::string out_file;
 };
@@ -422,7 +426,7 @@ struct Options {
 inline void usage(const char* prog) {
   std::fprintf(stderr,
                "usage: %s -n SQUARES [-b 16|32] [-k PRIMES] [-l LANES] [-r FIRST:LAST] [-g GPUS] [-v 0|1] [-T THREADS] [-B BLOCKS_PER_SM] [-o FILE] [--resume FILE] [--info]\n"
-               "       %s --crt FILE...\n",
+               "       %s --crt FILE... [--check M1,M2,...] [--assume M:R] [--bound FILE]\n",
                prog, prog);
   std::exit(2);
 }
@@ -454,10 +458,176 @@ inline Options parse(int argc, char** argv) {
     else if (a == "-o") o.out_file = need();
     else if (a == "--r32") o.r32 = std::atoi(need());
     else if (a == "--crt") {
-      while (i + 1 < argc) o.crt_files.push_back(argv[++i]);
-    } else usage(argv[0]);
+      while (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) o.crt_files.push_back(argv[++i]);
+    } else if (a == "--check") o.crt_checks.push_back(need());
+    else if (a == "--assume") o.crt_assumes.push_back(need());
+    else if (a == "--bound") o.crt_bound = need();
+    else usage(argv[0]);
   }
   return o;
+}
+
+inline uint64_t inv_mod(uint64_t a, uint64_t m) {
+  long long g = (long long)(a % m), r = (long long)m, x = 1, xr = 0;
+  while (r) {
+    long long q = g / r;
+    long long t = g - q * r;
+    g = r;
+    r = t;
+    t = x - q * xr;
+    x = xr;
+    xr = t;
+  }
+  return (uint64_t)(((x % (long long)m) + (long long)m) % (long long)m);
+}
+
+inline uint64_t gcd64(uint64_t a, uint64_t b) {
+  while (b) {
+    uint64_t t = a % b;
+    a = b;
+    b = t;
+  }
+  return a;
+}
+
+inline Big garner(const std::vector<uint32_t>& ms, const std::vector<uint32_t>& rs, Big& prod) {
+  size_t k = ms.size();
+  std::vector<uint64_t> dg(k);
+  for (size_t i = 0; i < k; ++i) {
+    uint64_t mi = ms[i], acc = 0, pw = 1 % mi;
+    for (size_t j = 0; j < i; ++j) {
+      acc = (acc + dg[j] % mi * pw) % mi;
+      pw = pw * (ms[j] % mi) % mi;
+    }
+    dg[i] = (rs[i] % mi + mi - acc) % mi * inv_mod(pw, mi) % mi;
+  }
+  Big x;
+  for (size_t i = k; i-- > 0;) x.mul_add(ms[i], (uint32_t)dg[i]);
+  while (!x.d.empty() && x.d.back() == 0) x.d.pop_back();
+  prod.d.assign(1, 1);
+  for (size_t i = 0; i < k; ++i) prod.mul_add(ms[i], 0);
+  return x;
+}
+
+inline int big_cmp(const Big& a, const Big& b) {
+  size_t na = a.d.size(), nb = b.d.size();
+  while (na && !a.d[na - 1]) --na;
+  while (nb && !b.d[nb - 1]) --nb;
+  if (na != nb) return na < nb ? -1 : 1;
+  for (size_t i = na; i-- > 0;)
+    if (a.d[i] != b.d[i]) return a.d[i] < b.d[i] ? -1 : 1;
+  return 0;
+}
+
+inline double big_log2(const Big& a) {
+  size_t n = a.d.size();
+  while (n && !a.d[n - 1]) --n;
+  if (!n) return -1;
+  long double m = 0;
+  for (size_t i = n; i-- > 0 && i + 4 > n;) m = m * 4294967296.0L + a.d[i];
+  size_t used = n < 3 ? n : 3;
+  return (double)(std::log2(m) + 32.0L * (n - used));
+}
+
+inline size_t big_bits(const Big& a) {
+  for (size_t i = a.d.size(); i-- > 0;)
+    if (a.d[i]) return i * 32 + 32 - __builtin_clz(a.d[i]);
+  return 0;
+}
+
+inline std::vector<std::string> split_on(const std::string& s, char c) {
+  std::vector<std::string> v;
+  std::string cur;
+  for (char ch : s) {
+    if (ch == c) {
+      if (!cur.empty()) v.push_back(cur);
+      cur.clear();
+    } else cur += ch;
+  }
+  if (!cur.empty()) v.push_back(cur);
+  return v;
+}
+
+inline int crt_bounded(const Results& R, const Options& o) {
+  std::set<uint32_t> chk;
+  for (auto& a : o.crt_checks)
+    for (auto& t : split_on(a, ',')) chk.insert((uint32_t)std::strtoul(t.c_str(), nullptr, 10));
+  std::vector<uint32_t> ms, rs;
+  for (auto& a : o.crt_assumes) {
+    auto v = split_on(a, ':');
+    if (v.size() != 2) {
+      std::printf("bad --assume %s\n", a.c_str());
+      return 1;
+    }
+    ms.push_back((uint32_t)std::strtoul(v[0].c_str(), nullptr, 10));
+    rs.push_back((uint32_t)std::strtoul(v[1].c_str(), nullptr, 10));
+  }
+  size_t nassume = ms.size();
+  for (auto it = R.res.rbegin(); it != R.res.rend(); ++it)
+    if (!chk.count(it->first)) {
+      ms.push_back(it->first);
+      rs.push_back(it->second);
+    }
+  if (ms.size() < 2) {
+    std::printf("need at least 2 moduli\n");
+    return 1;
+  }
+  for (size_t i = 0; i < ms.size(); ++i)
+    for (size_t j = 0; j < i; ++j)
+      if (gcd64(ms[i], ms[j]) != 1) {
+        std::printf("moduli %u and %u share a factor\n", ms[i], ms[j]);
+        return 1;
+      }
+  Big M;
+  Big x = garner(ms, rs, M);
+  bool ok = true;
+  size_t np = 0;
+  std::string other, assumed;
+  for (size_t i = 0; i < ms.size(); ++i) {
+    if (i < nassume) assumed += (assumed.empty() ? "" : ",") + std::to_string(ms[i]) + ":" + std::to_string(rs[i]);
+    else if (is_prime(ms[i]) && ms[i] > 32768) ++np;
+    else other += (other.empty() ? "" : ",") + std::to_string(ms[i]);
+    if (x.mod(ms[i]) != rs[i] % ms[i]) ok = false;
+  }
+  std::printf("moduli %zu primes16 %zu other %s assumed %s\n", ms.size(), np, other.empty() ? "-" : other.c_str(),
+              assumed.empty() ? "-" : assumed.c_str());
+  std::printf("product_log2 %.6f\n", big_log2(M));
+  if (!o.crt_bound.empty()) {
+    std::ifstream in(o.crt_bound);
+    std::string s, line;
+    while (std::getline(in, line))
+      if (!line.empty() && line[0] != '#') s += line;
+    Big U;
+    for (char ch : s)
+      if (ch >= '0' && ch <= '9') U.mul_add(10, (uint32_t)(ch - '0'));
+    if (U.d.empty()) {
+      std::printf("cannot read a bound from %s\n", o.crt_bound.c_str());
+      return 1;
+    }
+    bool above = big_cmp(M, U) > 0, within = big_cmp(x, U) <= 0;
+    std::printf("bound_log2 %.6f product_above_bound %s answer_within_bound %s\n", big_log2(U), above ? "yes" : "no",
+                within ? "yes" : "no");
+    std::printf("unique %s\n", above && within ? "yes" : "no");
+    if (!(above && within)) ok = false;
+  }
+  for (uint32_t c : chk) {
+    auto it = R.res.find(c);
+    if (it == R.res.end()) {
+      std::printf("check %u missing\n", c);
+      ok = false;
+      continue;
+    }
+    bool good = x.mod(c) == it->second;
+    std::printf("check %u computed %u from_answer %u %s\n", c, it->second, x.mod(c), good ? "ok" : "FAIL");
+    if (!good) ok = false;
+  }
+  std::string xs = x.dec();
+  std::printf("mod4 %u\n", x.mod(4));
+  std::printf("bits %zu\n", big_bits(x));
+  std::printf("digits %zu\n", xs.size());
+  std::printf("answer %s\n", xs.c_str());
+  std::printf("check %s\n", ok ? "ok" : "FAIL");
+  return ok ? 0 : 1;
 }
 
 inline int crt_main(const Options& o) {
@@ -471,6 +641,7 @@ inline int crt_main(const Options& o) {
         return 1;
       }
   }
+  if (!o.crt_checks.empty() || !o.crt_assumes.empty() || !o.crt_bound.empty()) return crt_bounded(R, o);
   if (R.res.size() < 2) {
     std::printf("need at least 2 residues\n");
     return 1;
