@@ -1,6 +1,9 @@
 #pragma once
 #include "core.hpp"
+#include "fiber.hpp"
+#include "row6.hpp"
 
+#include <functional>
 #include <array>
 #include <chrono>
 #include <ctime>
@@ -65,13 +68,13 @@ inline bool is_prime(uint32_t x) {
   return true;
 }
 
-inline uint32_t prime_limit(int bits) { return bits == 16 ? 65535u : (1u << 27) - 1; }
+inline uint32_t prime_limit(int bits) { return bits == 32 ? (1u << 27) - 1 : (bits >= 16 ? 65535u : (1u << bits) - 1); }
 
 inline std::vector<uint32_t> prime_list(int count, int bits) {
   std::vector<uint32_t> ps;
   uint32_t x = prime_limit(bits);
   if (x % 2 == 0) --x;
-  for (; (int)ps.size() < count; x -= 2)
+  for (; (int)ps.size() < count && x >= 3; x -= 2)
     if (is_prime(x)) ps.push_back(x);
   return ps;
 }
@@ -146,8 +149,15 @@ inline Big crt(const std::vector<uint32_t>& ps, const std::vector<uint32_t>& rs)
 
 inline int default_prime_count(int W, int bits) {
   double need = 0.81 * W * W + 32;
-  double per = std::log2((double)prime_limit(bits)) - 0.01;
-  return (int)std::ceil(need / per) + 1;
+  if (bits >= 16) {
+    double per = std::log2((double)prime_limit(bits)) - 0.01;
+    return (int)std::ceil(need / per) + 1;
+  }
+  std::vector<uint32_t> ps = prime_list(400, bits);
+  double acc = 0;
+  int k = 0;
+  while (k < (int)ps.size() && acc < need) acc += std::log2((double)ps[k++]);
+  return k + 1;
 }
 
 inline double now_sec() {
@@ -155,23 +165,46 @@ inline double now_sec() {
   return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
+struct FoldRow {
+  int rows;
+  std::vector<uint32_t> v;
+};
+
 struct PassOut {
+  std::vector<FoldRow> fold;
+  int fold_rows = -1;
+  int fold_steps = 0;
+  std::vector<std::array<uint64_t, 2>> fold_fp;
+  bool fold_cmp = true;
+  std::vector<std::string> notes;
   std::vector<uint32_t> res;
   std::vector<std::vector<uint32_t>> rect;
+  int row0 = 0;
   std::vector<std::vector<std::array<uint64_t, 2>>> fp;
+  int depth = -1;
+  std::string depth_src;
 };
 
 struct Runner {
   virtual ~Runner() {}
   virtual const char* name() const = 0;
   int variant = 1;
+  int split = 10;
+  int fchunk = 64;
+  int v1upto = 3;
+  int smax = 10;
+  int smin = 8;
+  int dlb = 10;
   int tpb = 512;
   int bps = 16;
   int gpus = 0;
+  std::string out_file;
   std::vector<std::string> info;
   virtual PassOut pass(const Tab& T, const std::vector<uint32_t>& ps, int bits) = 0;
+  virtual void pass_all(const Tab& T, const std::vector<std::vector<uint32_t>>& grps, int bits,
+                        const std::function<void(size_t, const PassOut&, const std::string&, double)>& done);
   virtual double bytes_per_pass(const Tab& T, int lanes, int bits) const {
-    return (double)T.total * (bits / 8) * lanes;
+    return (double)T.total * (bits / 8.0) * lanes;
   }
 };
 
@@ -276,6 +309,73 @@ inline std::string utc_now() {
   char b[32];
   std::strftime(b, sizeof(b), "%Y-%m-%dT%H:%M:%SZ", &g);
   return b;
+}
+
+inline bool g_halt = false;
+
+inline bool prime_gate(const std::string& out_file, uint32_t prime, long long idx, size_t ndone, size_t ntot) {
+  if (out_file.empty()) return true;
+  const std::string path = out_file + ".gate";
+  const double t0 = now_sec();
+  double tnote = t0;
+  bool waiting = false;
+  std::string last;
+  for (;;) {
+    std::string w, all;
+    long long lim = -1, until = 0;
+    {
+      std::ifstream in(path);
+      if (!in) {
+        if (waiting) std::fprintf(stderr, "gate: %s removed, go: prime %u (index %lld) starts after waiting %.0fs\n", path.c_str(), prime, idx, now_sec() - t0);
+        return true;
+      }
+      std::getline(in, all);
+      std::istringstream ss(all);
+      ss >> w >> lim >> until;
+    }
+    if (w == "stop") {
+      std::fprintf(stderr, "gate: %s says stop: ending before prime %u (index %lld) with %zu of %zu primes of this process done, after waiting %.0fs\n", path.c_str(), prime, idx, ndone, ntot,
+                   now_sec() - t0);
+      return false;
+    }
+    if (w != "limit" || lim < 0) {
+      std::fprintf(stderr, "gate: %s has '%.80s', not 'limit <index> <until>' or 'stop': go, prime %u (index %lld) starts after waiting %.0fs\n", path.c_str(), all.c_str(), prime, idx,
+                   now_sec() - t0);
+      return true;
+    }
+    if (idx < lim) {
+      if (waiting) std::fprintf(stderr, "gate: go: %s says limit %lld until %lld, prime %u (index %lld) starts after waiting %.0fs\n", path.c_str(), lim, until, prime, idx, now_sec() - t0);
+      return true;
+    }
+    const long long nowt = (long long)std::time(nullptr);
+    if (!waiting || all != last) {
+      std::fprintf(stderr, "gate: waiting before prime %u (index %lld, %zu of %zu primes of this process done): %s says limit %lld until %lld (now %lld)\n", prime, idx, ndone, ntot, path.c_str(), lim, until,
+                   nowt);
+      waiting = true;
+      last = all;
+    }
+    if (until > 0 && nowt > until + 60) {
+      std::fprintf(stderr, "gate: no go or stop in %s by %lld + 60s: ending before prime %u (index %lld) with %zu of %zu primes of this process done, after waiting %.0fs\n", path.c_str(), until, prime, idx,
+                   ndone, ntot, now_sec() - t0);
+      return false;
+    }
+    if (now_sec() - tnote >= 60) {
+      tnote = now_sec();
+      std::fprintf(stderr, "gate: still waiting before prime %u (index %lld), %.0fs\n", prime, idx, tnote - t0);
+    }
+    usleep(500000);
+  }
+}
+
+inline void Runner::pass_all(const Tab& T, const std::vector<std::vector<uint32_t>>& grps, int bits,
+                             const std::function<void(size_t, const PassOut&, const std::string&, double)>& done) {
+  for (size_t g = 0; g < grps.size(); ++g) {
+    const std::string started = utc_now();
+    const double t1 = now_sec();
+    PassOut r = pass(T, grps[g], bits);
+    done(g, r, started, now_sec() - t1);
+    if (g_halt) break;
+  }
 }
 
 struct Results {
@@ -411,6 +511,12 @@ struct Options {
   int gpus = 0;
   int bits = 16;
   int variant = 1;
+  int split = 10;
+  int fchunk = 64;
+  int v1upto = 3;
+  int smax = 10;
+  int smin = 8;
+  int dlb = 10;
   int tpb = 512;
   int bps = 16;
   int r32 = -1;
@@ -425,7 +531,7 @@ struct Options {
 
 inline void usage(const char* prog) {
   std::fprintf(stderr,
-               "usage: %s -n SQUARES [-b 16|32] [-k PRIMES] [-l LANES] [-r FIRST:LAST] [-g GPUS] [-v 0|1] [-T THREADS] [-B BLOCKS_PER_SM] [-o FILE] [--resume FILE] [--info]\n"
+               "usage: %s -n SQUARES [-b 16|32] [-k PRIMES] [-l LANES] [-r FIRST:LAST] [-g GPUS] [-v 0|1|2] [-A SPLIT] [-T THREADS] [-B BLOCKS_PER_SM] [-o FILE] [--resume FILE] [--info]\n"
                "       %s --crt FILE... [--check M1,M2,...] [--assume M:R] [--bound FILE]\n",
                prog, prog);
   std::exit(2);
@@ -445,6 +551,12 @@ inline Options parse(int argc, char** argv) {
     else if (a == "-g") o.gpus = std::atoi(need());
     else if (a == "-b") o.bits = std::atoi(need());
     else if (a == "-v") o.variant = std::atoi(need());
+    else if (a == "-A") o.split = std::atoi(need());
+    else if (a == "-F") o.fchunk = std::atoi(need());
+    else if (a == "-J") o.v1upto = std::atoi(need());
+    else if (a == "-S") o.smax = std::atoi(need());
+    else if (a == "-s") o.smin = std::atoi(need());
+    else if (a == "-D") o.dlb = std::atoi(need());
     else if (a == "-T") o.tpb = std::atoi(need());
     else if (a == "-B") o.bps = std::atoi(need());
     else if (a == "-r") {
@@ -655,12 +767,19 @@ inline int app_main(int argc, char** argv, Runner& R) {
   if (o.n < 1 || o.n + 1 > MAXW) usage(argv[0]);
   int W = o.n + 1;
   R.variant = o.variant;
+  R.split = o.split;
+  R.fchunk = o.fchunk;
+  R.v1upto = o.v1upto;
+  R.smax = o.smax;
+  R.smin = o.smin;
+  R.dlb = o.dlb;
   R.tpb = o.tpb;
   R.gpus = o.gpus;
+  R.out_file = o.out_file;
   R.bps = o.bps;
   Tab T = make_tab(W);
   if (o.r32 >= 0 && o.r32 < T.r32) T.r32 = o.r32;
-  if (o.bits != 16 && o.bits != 32) usage(argv[0]);
+  if (o.bits != 16 && o.bits != 32 && o.bits != 10 && o.bits != 11 && o.bits != 12) usage(argv[0]);
   int k = o.k > 0 ? o.k : default_prime_count(W, o.bits);
   int last = o.last < 0 ? k : o.last;
   if (o.first < 0 || last > k || o.first >= last) usage(argv[0]);
@@ -682,17 +801,24 @@ inline int app_main(int argc, char** argv, Runner& R) {
                  " blocked " + std::to_string(T.nblk));
   head.push_back("# primes " + std::to_string(k) + " range " + std::to_string(o.first) + ":" +
                  std::to_string(last) + " lanes " + std::to_string(L) + " bits " +
-                 std::to_string(o.bits) + " variant " + std::to_string(o.variant) + " tpb " +
+                 std::to_string(o.bits) + " variant " + std::to_string(o.variant) + " split " + std::to_string(o.split) + " fchunk " + std::to_string(o.fchunk) + " v1upto " + std::to_string(o.v1upto) + " smax " + std::to_string(o.smax) + " smin " + std::to_string(o.smin) + " dlb " + std::to_string(o.dlb) + " tpb " +
                  std::to_string(o.tpb) + " bps " + std::to_string(o.bps));
   {
     char b[96];
     std::snprintf(b, sizeof(b), "# bytes_per_pass %.3e r32 %d", R.bytes_per_pass(T, L, o.bits), T.r32);
     head.push_back(b);
   }
+  if (std::getenv("FK_FOLD") && std::atoi(std::getenv("FK_FOLD")))
+    head.push_back("# fold " + std::to_string(std::atoi(std::getenv("FK_FOLD"))) + " rows_done " +
+                   std::to_string(W / 2) + " steps_done " + std::to_string(W % 2 ? W / 2 : 0));
   for (auto& x : head) std::printf("%s\n", x.c_str());
   std::fflush(stdout);
   if (o.info) return 0;
   std::vector<uint32_t> all = prime_list(k, o.bits);
+  if ((int)all.size() < k) {
+    std::fprintf(stderr, "only %zu primes below 2^%d\n", all.size(), o.bits);
+    return 2;
+  }
   char tag[64];
   std::snprintf(tag, sizeof(tag), "# fukashigi n=%d bits=%d", o.n, o.bits);
   Results res;
@@ -732,32 +858,64 @@ inline int app_main(int argc, char** argv, Runner& R) {
     std::fflush(out);
     fsync(fileno(out));
   };
+  const char* rows_env = std::getenv("FK_ROWS");
+  if (rows_env && (std::atoi(rows_env) < 7 || (o.bits != 16 && o.bits != 32) || out || !o.resume_files.empty() || std::getenv("FK_TP"))) {
+    std::fprintf(stderr, "FK_ROWS needs at least 7 rows, -b 16 or 32, and works without -o, --resume and FK_TP\n");
+    return 2;
+  }
+  if (rows_env) std::printf("# rows %d\n", std::atoi(rows_env));
   std::vector<uint32_t> ps;
   for (int i = o.first; i < last; ++i)
     if (!res.res.count(all[i])) ps.push_back(all[i]);
   std::printf("# resumed %zu todo %zu\n", res.res.size(), ps.size());
   std::fflush(stdout);
   double t0 = now_sec();
+  std::vector<std::vector<uint32_t>> grps;
+  std::vector<size_t> reals;
   for (size_t g = 0; g < ps.size(); g += L) {
     std::vector<uint32_t> grp(ps.begin() + g, ps.begin() + std::min(ps.size(), g + L));
-    size_t real = grp.size();
+    reals.push_back(grp.size());
     while ((int)grp.size() < L) grp.push_back(grp.back());
-    std::string started = utc_now();
-    double t1 = now_sec();
-    PassOut r = R.pass(T, grp, o.bits);
-    double sec = now_sec() - t1;
+    grps.push_back(grp);
+  }
+  bool fold_bad = false;
+  R.pass_all(T, grps, o.bits, [&](size_t gi, const PassOut& r, const std::string& started, double sec) {
+    const std::vector<uint32_t>& grp = grps[gi];
     std::vector<std::string> lines;
-    for (size_t l = 0; l < real; ++l) {
+    for (size_t l = 0; l < reals[gi]; ++l) {
+      if (r.depth >= 0) lines.push_back("# depth " + std::to_string(grp[l]) + " " + std::to_string(r.depth) + " " + r.depth_src);
       for (size_t i = 0; i < r.fp.size(); ++i)
-        lines.push_back("fingerprint " + std::to_string(grp[l]) + " " + std::to_string(i + 1) + " " +
+        lines.push_back("fingerprint " + std::to_string(grp[l]) + " " + std::to_string(i + 1 + r.row0) + " " +
                         std::to_string(r.fp[i][l][0]) + " " + std::to_string(r.fp[i][l][1]));
       for (size_t i = 0; i < r.rect.size(); ++i)
-        lines.push_back("rect " + std::to_string(grp[l]) + " " + std::to_string(i + 1) + " " +
+        lines.push_back("rect " + std::to_string(grp[l]) + " " + std::to_string(i + 1 + r.row0) + " " +
                         std::to_string(W) + " " + std::to_string(r.rect[i][l]));
-      lines.push_back("residue " + std::to_string(grp[l]) + " " + std::to_string(r.res[l]));
+      for (size_t i = 0; i < r.fold.size(); ++i) {
+        const int H = r.fold[i].rows;
+        if (r.fold[i].v[l] == UINT32_MAX) {
+          lines.push_back("# foldrect " + std::to_string(grp[l]) + " " + std::to_string(H) + " " + std::to_string(W) + " skipped (check glue only on the first prime of the process)");
+          continue;
+        }
+        lines.push_back("foldrect " + std::to_string(grp[l]) + " " + std::to_string(H) + " " + std::to_string(W) +
+                        " " + std::to_string(r.fold[i].v[l]));
+        const int k = H - 1 - r.row0;
+        if (r.fold_cmp && H < W && k >= 0 && k < (int)r.rect.size()) {
+          const bool ok = r.rect[k][l] == r.fold[i].v[l];
+          if (!ok) fold_bad = true;
+          lines.push_back("# foldcheck " + std::to_string(grp[l]) + " " + std::to_string(H) + " " +
+                          std::to_string(W) + " dp " + std::to_string(r.rect[k][l]) + " fold " +
+                          std::to_string(r.fold[i].v[l]) + (ok ? " ok" : " FAIL"));
+        }
+      }
+      if (r.fold_rows >= 0)
+        lines.push_back("foldfp " + std::to_string(grp[l]) + " " + std::to_string(r.fold_rows) + " " +
+                        std::to_string(r.fold_steps) + " " + std::to_string(r.fold_fp[l][0]) + " " +
+                        std::to_string(r.fold_fp[l][1]));
+      if (!rows_env) lines.push_back("residue " + std::to_string(grp[l]) + " " + std::to_string(r.res[l]));
     }
+    for (auto& x : r.notes) lines.push_back("# " + x);
     char b[128];
-    std::snprintf(b, sizeof(b), "# pass %zu start %s seconds %.3f", g / L, started.c_str(), sec);
+    std::snprintf(b, sizeof(b), "# pass %zu start %s seconds %.3f", gi, started.c_str(), sec);
     lines.push_back(b);
     std::string err;
     for (auto& x : lines) {
@@ -767,12 +925,20 @@ inline int app_main(int argc, char** argv, Runner& R) {
     }
     sync();
     std::fflush(stdout);
-  }
+    if (gi + 1 < grps.size()) {
+      const uint32_t nx = grps[gi + 1][0];
+      long long ix = -1;
+      for (size_t q = 0; q < all.size(); ++q)
+        if (all[q] == nx) ix = (long long)q;
+      if (!prime_gate(o.out_file, nx, ix, gi + 1, grps.size())) g_halt = true;
+    }
+  });
   std::printf("# total_seconds %.3f\n", now_sec() - t0);
   int rc = 0;
   bool complete = true;
   for (uint32_t p : all) complete &= res.res.count(p) > 0;
-  if (complete && k >= 2) rc = report(res, out, o.n);
+  if (complete && k >= 2 && !rows_env) rc = report(res, out, o.n);
+  if (fold_bad) rc = 1;
   if (out) {
     std::fprintf(out, "# finished %zu/%d %s\n", res.res.size(), k, utc_now().c_str());
     sync();

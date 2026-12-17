@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
 
 #if defined(__CUDACC__)
@@ -39,6 +40,15 @@ template <typename CT>
 CT* fk_bounds_at(uint64_t r, int K);
 #endif
 
+HD uint32_t fdiv(uint32_t x, uint32_t d, uint32_t m) {
+  if (d == 1) return x;
+  uint32_t g = (uint32_t)(((uint64_t)x * m) >> 32);
+  if ((uint64_t)g * d > x) --g;
+  return g;
+}
+
+inline uint32_t fdiv_magic(uint32_t d) { return d <= 1 ? 0u : 0xFFFFFFFFu / d + 1u; }
+
 template <typename CT>
 struct Mem {
   CT* pm[MAXG];
@@ -48,19 +58,32 @@ struct Mem {
   uint64_t bshard;
   uint32_t mu;
   uint32_t bu;
+  uint32_t mi;
+  uint32_t bi;
   int G;
+  int ma;
+  uint64_t mlo[MAXG + 1];
+  HD uint32_t mshard_of(uint64_t r) const {
+    if (ma) {
+      uint32_t g = 0;
+      for (int k = 1; k < G; ++k) g += r >= mlo[k];
+      return g;
+    }
+    return fdiv((uint32_t)(r >> SHARD_SHIFT), mu, mi);
+  }
+  uint64_t mcount(int g) const { return mlo[g + 1] - mlo[g]; }
   HD CT* at(uint64_t r, int K) const {
 #if defined(FK_BOUNDS)
     return fk_bounds_at<CT>(r, K);
 #endif
     if (G == 1) return pm[0] + r * (uint64_t)K;
     if (r < nmain) {
-      uint32_t g = (uint32_t)(r >> SHARD_SHIFT) / mu;
+      uint32_t g = mshard_of(r);
       FK_TOUCH(g);
-      return pm[g] + (r - (uint64_t)g * mshard) * (uint64_t)K;
+      return pm[g] + (r - mlo[g]) * (uint64_t)K;
     }
     r -= nmain;
-    uint32_t g = (uint32_t)(r >> SHARD_SHIFT) / bu;
+    uint32_t g = fdiv((uint32_t)(r >> SHARD_SHIFT), bu, bi);
     FK_TOUCH(g);
     return pb[g] + (r - (uint64_t)g * bshard) * (uint64_t)K;
   }
@@ -86,6 +109,12 @@ inline void mem_layout(Mem<CT>& M, const Tab& T, int G) {
   M.bshard = G == 1 ? T.nblk : shard_size(T.nblk, G);
   M.mu = (uint32_t)(M.mshard >> SHARD_SHIFT);
   M.bu = (uint32_t)(M.bshard >> SHARD_SHIFT);
+  M.mi = fdiv_magic(M.mu);
+  M.bi = fdiv_magic(M.bu);
+  M.ma = 0;
+  for (int g = 0; g <= MAXG; ++g) M.mlo[g] = std::min<uint64_t>(T.nmain, (uint64_t)g * M.mshard);
+  if (G == 1) M.mlo[1] = T.total;
+  else M.mlo[G] = T.nmain;
   for (int g = 0; g < MAXG; ++g) {
     M.pm[g] = nullptr;
     M.pb[g] = nullptr;
@@ -172,7 +201,7 @@ HD uint32_t barrett(uint32_t p) { return 0xFFFFFFFFu / p; }
 
 template <typename CT, int K>
 HD void group_update(const Tab& T, const Mem<CT>& M, const uint32_t* P, const uint32_t* BM,
-                     uint64_t tau, int j) {
+                     uint64_t tau, int j, bool rev = false) {
   const int W = T.W;
   const uint64_t bidx = T.nmain + tau;
   uint64_t code = put(unrank_str(T, tau, W - 1, j), j, 0);
@@ -238,8 +267,8 @@ HD void group_update(const Tab& T, const Mem<CT>& M, const uint32_t* P, const ui
       pb[l] = (CT)reduce_mod(acc[l], P[l], BM[l]);
     }
   } else {
-    CT* p0X = M.at(base + mid(T, j, h, 0, c), K);
-    const CT* pX0 = M.at(base + mid(T, j, h, c, 0), K);
+    CT* p0X = M.at(base + mid(T, j, h, rev ? c : 0, rev ? 0 : c), K);
+    const CT* pX0 = M.at(base + mid(T, j, h, rev ? 0 : c, rev ? c : 0), K);
 #pragma unroll
     for (int l = 0; l < K; ++l) {
       uint32_t o0X = p0X[l];
@@ -535,6 +564,51 @@ HD void row_convert(const Tab& T, const Mem<CT>& M, const uint32_t* P, const uin
     pm[l] = (CT)reduce_mod((uint32_t)pm[l] + pb[l], P[l], BM[l]);
     pb[l] = 0;
   }
+}
+
+template <typename CT>
+inline void mem_align(Mem<CT>& M, const Tab& T) {
+  if (M.G == 1) return;
+  const int W = T.W;
+  const int j = W / 2;
+  for (int g = 1; g < M.G; ++g) {
+    const uint64_t tau = std::min<uint64_t>(T.nblk - 1, (uint64_t)g * M.bshard);
+    const uint64_t code = put(unrank_str(T, tau, W - 1, j), j, 0);
+    uint64_t r = rank_str(T, code, W, -1);
+    if (r < M.mlo[g - 1]) r = M.mlo[g - 1];
+    if (r > T.nmain) r = T.nmain;
+    M.mlo[g] = r;
+  }
+  M.mlo[M.G] = T.nmain;
+  M.ma = 1;
+}
+
+}
+
+namespace fk {
+
+HD uint64_t end1_code(int W, uint64_t idx) {
+  int m = 0;
+  uint64_t bits = 0;
+  if (idx) {
+#if defined(__CUDA_ARCH__)
+    m = 64 - __clzll((long long)idx);
+#else
+    m = 64 - __builtin_clzll(idx);
+#endif
+    bits = idx - (1ull << (m - 1));
+  }
+  const int k = W - 1 - m;
+  uint64_t c = put(0, k, 2);
+  int h = 0;
+  for (int t = 0; t < m; ++t) {
+    const bool tog = t < m - 1 ? ((bits >> t) & 1) : h == 1;
+    if (tog) {
+      c = put(c, k + 1 + t, h == 0 ? 1 : 2);
+      h ^= 1;
+    }
+  }
+  return c;
 }
 
 }
