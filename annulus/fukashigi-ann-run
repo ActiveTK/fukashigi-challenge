@@ -1,0 +1,661 @@
+#!/usr/bin/env python3
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from math import comb
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ORIGIN = "shymohn99/a007764 db9b7e4"
+
+KNOWN = {
+    8: 789360053252,
+    10: 41044208702632496804,
+    12: 182413291514248049241470885236,
+    13: 64528039343270018963357185158482118,
+    14: 69450664761521361664274701548907358996488,
+    15: 227449714676812739631826459327989863387613323440,
+    16: 2266745568862672746374567396713098934866324885408319028,
+    18: 6344814611237963971310297540795524400449443986866480693646369387855336,
+}
+
+PROFILES = {
+    "desktop": {"batch": 512, "column-block": 256, "vram-mib": 4608},
+    "large": {"batch": 2048, "column-block": 1024, "vram-mib": 16384},
+    "ray16-8g": {"batch": 256, "column-block": 128, "vram-mib": 6400},
+    "ray16-12g": {"batch": 512, "column-block": 256, "vram-mib": 10752},
+    "ray16-24g": {"batch": 1024, "column-block": 512, "vram-mib": 19456},
+}
+
+BASE = {"cut": 8, "group-turns": 13, "edges": 4, "leaf": 3072, "block-threads": 128, "duty": 100}
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def utc():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def size(n, outer, h):
+    total = 0
+    for k in range(1 - outer, n + 1, 2):
+        m = k + outer
+        j = (m - 2 * h - 1) // 2
+        if j >= 0:
+            total += comb(n, k) * (comb(m, j) - (comb(m, j - 1) if j else 0))
+    return total
+
+
+def partition(n):
+    r = n // 2
+    rays = [(r, 0), (r, 1), (n - r, 1), (n - r, 0)]
+    dims = [min(size(d, e, h) for d, e in rays) for h in range(8)]
+    limit = (max(dims) + 63) // 64
+    out = []
+    for h in reversed(range(8)):
+        total = dims[h]
+        if not total:
+            continue
+        count = (total + limit - 1) // limit
+        for j in range(count):
+            out.append((h, j * total // count, (j + 1) * total // count))
+    return out
+
+
+def primes16(count):
+    out = []
+    q = 65521
+    while len(out) < count and q > 32768:
+        if all(q % d for d in range(3, int(q ** 0.5) + 1, 2)):
+            out.append(q)
+        q -= 2
+    return out
+
+
+class Engine:
+    def __init__(self, nvrtc=None):
+        kit = os.path.join(HERE, "annulus")
+        if os.path.isfile(kit):
+            self.binary = kit
+            self.kernel_dir = os.path.join(HERE, "kernel")
+        else:
+            self.binary = os.path.join(HERE, "a007764", "src", "annulus")
+            self.kernel_dir = os.path.join(HERE, "a007764", "src")
+        if not os.path.isfile(self.binary):
+            sys.exit("annjob: engine binary not found at " + self.binary)
+        self.kernel = os.path.join(self.kernel_dir, "kernel.cu")
+        self.nvrtc = nvrtc or self.find_nvrtc()
+        self.binary_sha = sha256_file(self.binary)
+
+    def find_nvrtc(self):
+        cands = []
+        lib = os.path.join(HERE, "lib")
+        if os.path.isdir(lib):
+            for nm in sorted(os.listdir(lib)):
+                if nm.startswith("libnvrtc.so"):
+                    cands.append(os.path.join(lib, nm))
+        env = os.environ.get("ANNULUS_NVRTC")
+        if env:
+            cands.insert(0, env)
+        try:
+            import sysconfig
+            pure = sysconfig.get_path("purelib")
+            for sub in ("cuda_nvrtc/lib/libnvrtc.so.12", "cu13/lib/libnvrtc.so.13"):
+                cands.append(os.path.join(pure, "nvidia", sub))
+        except Exception:
+            pass
+        for root in ("/usr/local/cuda/lib64", "/usr/lib/x86_64-linux-gnu"):
+            for nm in ("libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.12"):
+                cands.append(os.path.join(root, nm))
+        for c in cands:
+            if os.path.isfile(c):
+                return os.path.realpath(c)
+        return None
+
+    def env(self):
+        e = os.environ.copy()
+        if self.nvrtc:
+            d = os.path.dirname(self.nvrtc)
+            old = e.get("LD_LIBRARY_PATH")
+            e["LD_LIBRARY_PATH"] = d + (os.pathsep + old if old else "")
+        return e
+
+    def nvrtc_info(self):
+        if not self.nvrtc:
+            return "# nvrtc library system-search"
+        ver = "unknown"
+        try:
+            lib = ctypes.CDLL(self.nvrtc)
+            a, b = ctypes.c_int(0), ctypes.c_int(0)
+            if lib.nvrtcVersion(ctypes.byref(a), ctypes.byref(b)) == 0:
+                ver = "%d.%d" % (a.value, b.value)
+        except Exception:
+            pass
+        line = "# nvrtc library %s version %s sha256 %s" % (os.path.basename(self.nvrtc), ver, sha256_file(self.nvrtc))
+        d = os.path.dirname(self.nvrtc)
+        for nm in sorted(os.listdir(d)):
+            if nm.startswith("libnvrtc-builtins.so") and ".alt." not in nm:
+                line += " builtins %s sha256 %s" % (nm, sha256_file(os.path.join(d, nm)))
+        return line
+
+    def kernel_info(self):
+        h = hashlib.sha256()
+        names = sorted(x for x in os.listdir(self.kernel_dir) if x.endswith((".cu", ".cuh")))
+        for nm in names:
+            h.update((nm + " " + sha256_file(os.path.join(self.kernel_dir, nm)) + "\n").encode())
+        return "# kernel files %d sha256 %s" % (len(names), h.hexdigest())
+
+    def flags(self, w, h, p, st):
+        byte = p < 256
+        v = dict(BASE)
+        v.update(PROFILES[st["profile"]])
+        if byte:
+            v["edges"] = 3
+            v["leaf"] = 4096
+        v.update(st["set"])
+        cmd = [self.binary, "--width", w]
+        if h != w:
+            cmd += ["--height", h]
+        cmd += ["--bits", 8 if byte else 16]
+        for k in ("cut", "group-turns", "batch", "column-block", "edges", "leaf", "block-threads", "duty", "vram-mib"):
+            if k in v and str(v[k]) != "":
+                cmd += ["--" + k, v[k]]
+        if byte or st["paired"]:
+            cmd.append("--pair-columns")
+        cmd += ["--kernel", self.kernel, "--gpu"]
+        if self.nvrtc:
+            cmd += ["--nvrtc", self.nvrtc]
+        if st["verbose"]:
+            cmd.append("--verbose")
+        return cmd
+
+    def run(self, cmd, expect, on_line, note, dump=None):
+        env = self.env()
+        if dump:
+            env["ANNULUS_DUMP"] = dump
+        cmd = [str(x) for x in cmd]
+        t0 = time.time()
+        child = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        state = {"ready": None, "seen": 0, "t": t0}
+
+        def errs():
+            for line in child.stderr:
+                line = line.rstrip("\n")
+                if line.startswith("ready "):
+                    state["ready"] = line.split()[1]
+                    note("ready", line)
+                sys.stderr.write("engine: " + line + "\n")
+                sys.stderr.flush()
+
+        def beat():
+            while child.poll() is None:
+                time.sleep(30)
+                if child.poll() is None:
+                    sys.stderr.write("alive %s elapsed %.0f rows %d of %d\n" % (utc(), time.time() - t0, state["seen"], expect))
+                    sys.stderr.flush()
+
+        te = threading.Thread(target=errs, daemon=True)
+        tb = threading.Thread(target=beat, daemon=True)
+        te.start()
+        tb.start()
+        for line in child.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            now = time.time()
+            on_line(state["seen"], line, now - state["t"])
+            state["t"] = now
+            state["seen"] += 1
+        rc = child.wait()
+        te.join(5)
+        return rc, state["seen"]
+
+
+def dump_info(prefix):
+    out = []
+    try:
+        s = sha256_file(prefix + ".cu")
+        t = sha256_file(prefix + ".ptx")
+        a = open(prefix + ".arg").read().strip()
+        out = [s, t, a]
+    except OSError:
+        pass
+    for ext in (".cu", ".ptx", ".arg"):
+        try:
+            os.remove(prefix + ext)
+        except OSError:
+            pass
+    return out
+
+
+def gpu_lines():
+    out = []
+    try:
+        q = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total,driver_version,uuid", "--format=csv,noheader"], capture_output=True, text=True, timeout=30)
+        vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+        for line in q.stdout.strip().splitlines():
+            out.append("# gpu " + line.strip())
+        if vis is not None:
+            out.append("# cuda visible devices " + vis)
+    except Exception:
+        out.append("# gpu unknown")
+    return out
+
+
+def commit_text():
+    f = os.path.join(HERE, "commit.txt")
+    if os.path.isfile(f):
+        return open(f).read().strip()
+    try:
+        c = subprocess.run(["git", "-C", HERE, "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True).stdout.strip()
+        d = subprocess.run(["git", "-C", HERE, "status", "--porcelain", "--", "."], capture_output=True, text=True).stdout.strip()
+        return (c or "unknown") + ("-dirty" if d else "")
+    except Exception:
+        return "unknown"
+
+
+def slice_run(E, st, n, mods, pieces, on_value, note, dump=None):
+    w = n + 1
+    mirror = st["mirror"] and w % 2 == 0
+    cmd = E.flags(w, w, mods[0], st)
+    cmd += ["--mod", ",".join(str(m) for m in mods)]
+    if mirror:
+        cmd.append("--mirror")
+    for z in pieces:
+        cmd += ["--slice", 2, z[0], z[1], z[2]]
+    keys = [(p, z) for p in mods for z in pieces]
+
+    def on_line(i, line, dt):
+        f = line.split()
+        if i >= len(keys):
+            raise RuntimeError("extra engine output " + line)
+        p, z = keys[i]
+        if mirror:
+            if f[0] != "M1":
+                raise RuntimeError("engine row without the reflection tag: " + line)
+            f = f[1:]
+        head = [int(x) for x in f[:7]]
+        if head != [p, w, w, 2, z[0], z[1], z[2]]:
+            raise RuntimeError("unexpected engine row " + line)
+        vals = [int(x) for x in f[7:]]
+        if (not mirror and len(vals) != 1) or any(v < 0 or v >= p for v in vals):
+            raise RuntimeError("bad engine values " + line)
+        on_value(i, p, z, sum(vals) % p, line, dt)
+
+    rc, seen = E.run(cmd, len(keys), on_line, note, dump)
+    return rc == 0 and seen == len(keys)
+
+
+def face_run(E, st, w, p, face, total, dump=None):
+    cmd = E.flags(w, w, p, st) + ["--face", face[0], face[1], "--mod", p]
+    rows = []
+    rc, seen = E.run(cmd, 1, lambda i, line, dt: rows.append(line), lambda *x: None, dump)
+    if rc != 0 or seen != 1:
+        return False
+    f = rows[0].split()
+    if [int(x) for x in f[:3]] != [p, w, w] or len(f) != 4:
+        raise RuntimeError("unexpected engine row " + rows[0])
+    total[0] += int(f[3])
+    return True
+
+
+def tests_for(w):
+    if w <= 30:
+        return [(14, 65521), (16, 65521)]
+    if w % 2:
+        return [(13, 65521), (15, 65521), (18, 65521, (15, 16)), (18, 65521, (16, 15))]
+    return [(14, 65521), (16, 65521), (18, 65521, (16, 16))]
+
+
+def selftest(E, st, emit):
+    t0 = time.time()
+    ok_all = True
+    count = 0
+    for case in st["tests"]:
+        w, p = case[0], case[1]
+        face = case[2] if len(case) > 2 else None
+        total = [0]
+
+        def on_value(i, q, z, v, line, dt):
+            total[0] += v
+
+        dump = os.path.join(tempfile.gettempdir(), "annjob-%d-self" % os.getpid())
+        try:
+            if face:
+                good = face_run(E, st, w, p, face, total, dump)
+            else:
+                good = slice_run(E, st, w - 1, [p], partition(w), on_value, lambda *a: None, dump)
+        except RuntimeError as e:
+            sys.stderr.write("selftest error %s\n" % e)
+            good = False
+        info = dump_info(dump)
+        got = total[0] % p
+        want = KNOWN[w] % p
+        ok = good and got == want
+        ok_all &= ok
+        count += 1
+        emit("selftest %d %d %d expect %d %s%s" % (w - 1, p, got, want, "ok" if ok else "FAIL", " face %d %d" % face if face else ""))
+        if info:
+            emit("# selftest kernel source sha256 %s ptx sha256 %s options %s" % (info[0], info[1], info[2]))
+    emit("# selftest seconds %.3f" % (time.time() - t0))
+    emit("selftest %s %d" % ("passed" if ok_all else "FAILED", count))
+    return ok_all
+
+
+def read_jobs(path):
+    jobs = []
+    for line in open(path):
+        f = line.split()
+        if len(f) == 8 and f[0] == "job":
+            jobs.append(tuple(int(x) for x in f[1:]))
+    return jobs
+
+
+def settings(a):
+    st = {"profile": a.profile, "set": {}, "paired": a.paired, "verbose": a.verbose, "mirror": not a.no_mirror, "tests": tests_for(getattr(a, "board", 0))}
+    if a.profile_default and getattr(a, "board", 0) >= 31:
+        st["profile"] = "ray16-12g"
+    conf = a.conf or os.path.join(HERE, "engine.json")
+    if os.path.isfile(conf):
+        c = json.load(open(conf))
+        st["profile"] = c.get("profile", st["profile"]) if a.profile_default else st["profile"]
+        st["set"].update(c.get("set", {}))
+        st["paired"] = st["paired"] or bool(c.get("paired", False))
+    for kv in a.set or []:
+        k, _, v = kv.partition("=")
+        st["set"][k] = v
+    return st
+
+
+def cmd_jobs(a):
+    w = a.n + 1
+    if a.m:
+        mods = [int(x) for x in a.m.split(",")]
+    else:
+        lo, hi = (int(x) for x in a.r.split(":"))
+        mods = primes16(max(a.k, hi))[lo:hi]
+    pieces = partition(w)
+    cols = sum(z[2] - z[1] for z in pieces)
+    print("# fukashigi-annulus jobs n=%d vertices=%d columns %d parts %d layout a007764 moduli %d jobs %d" % (a.n, w, cols, len(pieces), len(mods), len(pieces) * len(mods)))
+    i = 0
+    for m in mods:
+        for z in pieces:
+            print("job %d %d %d 0 %d %d %d" % (i, a.n, m, z[0], z[1], z[2]))
+            i += 1
+
+
+def cmd_run(a):
+    jobs = read_jobs(a.jobs_in)
+    a.board = a.tests_board or (jobs[0][1] + 1 if jobs else 0)
+    st = settings(a)
+    E = Engine(a.nvrtc)
+    if a.ids:
+        lo, hi = (int(x) for x in a.ids.split(":"))
+        jobs = [j for j in jobs if lo <= j[0] < hi]
+    if not jobs:
+        sys.exit("annjob: no jobs with these ids")
+    n = jobs[0][1]
+    w = n + 1
+    layout = set(partition(w))
+    for j in jobs:
+        if j[1] != n or j[3] != 0 or (j[4], j[5], j[6]) not in layout:
+            sys.exit("annjob: job %d is not an interval of the a007764 layout for one n" % j[0])
+    done = set()
+    if os.path.isfile(a.o):
+        for line in open(a.o):
+            f = line.split()
+            if len(f) == 9 and f[0] == "result":
+                done.add(int(f[1]))
+    out = open(a.o, "a")
+
+    def emit(s):
+        out.write(s + "\n")
+        out.flush()
+        os.fsync(out.fileno())
+        print(s, flush=True)
+
+    emit("# fukashigi n=%d bits=16" % n)
+    emit("# build commit " + commit_text())
+    emit("# binary sha256 " + E.binary_sha)
+    emit("# argv " + " ".join(sys.argv))
+    emit("# start " + utc())
+    emit("# engine a007764 (%s) nvrtc" % ORIGIN)
+    emit("# wrapper sha256 " + sha256_file(os.path.abspath(__file__)))
+    emit(E.kernel_info())
+    emit(E.nvrtc_info())
+    for g in gpu_lines():
+        emit(g)
+    emit("# squares %d vertices_per_row %d" % (n, w))
+    emit("# board %d %d face %d %d closures 1" % (w, w, w // 2, w // 2))
+    emit("# jobs file sha256 %s ids %d..%d count %d" % (sha256_file(a.jobs_in), jobs[0][0], jobs[-1][0], len(jobs)))
+    emit("# engine flags " + " ".join(str(x) for x in E.flags(w, w, jobs[0][2], st)[1:]) + (" --mirror" if st["mirror"] and w % 2 == 0 else ""))
+    if not a.no_selftest:
+        if not selftest(E, st, emit):
+            emit("# stopped: self test failed " + utc())
+            sys.exit(7)
+    todo = [j for j in jobs if j[0] not in done]
+    groups = []
+    for j in todo:
+        byte = j[2] < 256
+        if groups and groups[-1]["byte"] == byte and (j[2] in groups[-1]["mods"] or len(groups[-1]["mods"]) < a.mods_per_process):
+            groups[-1]["jobs"].append(j)
+            if j[2] not in groups[-1]["mods"]:
+                groups[-1]["mods"].append(j[2])
+        else:
+            groups.append({"byte": byte, "mods": [j[2]], "jobs": [j]})
+    final = []
+    for g in groups:
+        per = {}
+        for j in g["jobs"]:
+            per.setdefault(j[2], []).append(j)
+        sets = {}
+        for m in g["mods"]:
+            sets.setdefault(tuple((j[4], j[5], j[6]) for j in per[m]), []).append(m)
+        for pieces, mods in sets.items():
+            final.append((mods, list(pieces), {(j[2], j[4], j[5], j[6]): j[0] for m in mods for j in per[m]}))
+    rc_all = 0
+    for gi, (mods, pieces, ids) in enumerate(final):
+        dump = os.path.join(tempfile.gettempdir(), "annjob-%d-%d" % (os.getpid(), gi))
+        t0 = time.time()
+        first = [True]
+
+        def note(kind, line):
+            info = dump_info(dump)
+            if info:
+                emit("# kernel source sha256 %s ptx sha256 %s options %s" % (info[0], info[1], info[2]))
+            emit("# engine %s moduli %s intervals %d" % (line, ",".join(str(m) for m in mods), len(pieces)))
+
+        def on_value(i, p, z, v, line, dt):
+            jid = ids[(p, z[0], z[1], z[2])]
+            emit("result %d %d %d 0 %d %d %d %d" % (jid, n, p, z[0], z[1], z[2], v))
+            if line.startswith("M1 "):
+                emit("m1 " + line[3:])
+            emit("# job %d seconds %.3f columns_per_second %.2f%s" % (jid, dt, (z[2] - z[1]) / max(dt, 1e-9), " includes_setup" if first[0] else ""))
+            first[0] = False
+
+        try:
+            good = slice_run(E, st, n, mods, pieces, on_value, note, dump)
+        except RuntimeError as e:
+            emit("# engine error " + str(e))
+            good = False
+        dump_info(dump)
+        emit("# pass moduli %s seconds %.3f %s" % (",".join(str(m) for m in mods), time.time() - t0, "ok" if good else "FAILED"))
+        if not good:
+            rc_all = 6
+            break
+    emit("# finished %d jobs %s rc %d" % (len(todo), utc(), rc_all))
+    sys.exit(rc_all)
+
+
+def cmd_board(a):
+    st = settings(a)
+    E = Engine(a.nvrtc)
+    h = a.height or a.width
+    p = a.mod
+    if a.sliced:
+        if h != a.width:
+            sys.exit("annjob: intervals need a square")
+        total = [0]
+
+        def on_value(i, q, z, v, line, dt):
+            total[0] += v
+
+        good = slice_run(E, st, a.width - 1, [p], partition(a.width), on_value, lambda *x: None)
+        print("%d %d %d %d" % (p, a.width, h, total[0] % p), flush=True)
+        sys.exit(0 if good else 6)
+    cmd = E.flags(a.width, h, p, st)
+    if a.face:
+        cmd += ["--face", a.face[0], a.face[1]]
+    drop = set()
+    if a.plain:
+        drop = {"--column-block"}
+    c2 = []
+    skip = False
+    for x in cmd:
+        if skip:
+            skip = False
+            continue
+        if x in drop:
+            skip = True
+            continue
+        c2.append(x)
+    c2 += ["--mod", p]
+    rows = []
+    rc, seen = E.run(c2, 1, lambda i, line, dt: rows.append(line), lambda *x: None)
+    for r in rows:
+        print(r, flush=True)
+    sys.exit(0 if rc == 0 and seen == 1 else 6)
+
+
+def cmd_plan(a):
+    a.board = a.n + 1
+    st = settings(a)
+    E = Engine(a.nvrtc)
+    w = a.n + 1
+    p = a.mod
+    cmd = [x for x in E.flags(w, w, p, st) if x != "--gpu"]
+    if st["mirror"] and w % 2 == 0:
+        cmd.append("--mirror")
+    pieces = partition(w)
+    if a.parts:
+        lo, hi = (int(x) for x in a.parts.split(":"))
+        pieces = pieces[lo:hi]
+    for z in pieces:
+        cmd += ["--slice", 2, z[0], z[1], z[2]]
+    cmd += ["--plan"]
+    if a.detail:
+        cmd.append("--verbose")
+    r = subprocess.run([str(x) for x in cmd], env=E.env(), capture_output=True, text=True)
+    lines = [x for x in r.stdout.splitlines() if not x.startswith("slice ")]
+    print("# plan n=%d vertices=%d modulus %d intervals %d flags %s" % (a.n, w, p, len(pieces), " ".join(str(x) for x in cmd[1:cmd.index("--slice")] if True) if "--slice" in cmd else ""))
+    for x in lines:
+        print(x)
+    if r.returncode:
+        sys.stderr.write(r.stderr)
+    sys.exit(r.returncode)
+
+
+def cmd_audit(a):
+    for fn in a.files:
+        keys = {}
+        cur = None
+        for line in open(fn):
+            if line.startswith("# build commit"):
+                cur = {"commit": line.split()[-1], "results": 0}
+                keys.setdefault(fn, []).append(cur)
+            if cur is None:
+                continue
+            if line.startswith("# binary sha256 "):
+                cur["binary"] = line.split()[3]
+            elif line.startswith("# wrapper sha256 "):
+                cur["wrapper"] = line.split()[3]
+            elif line.startswith("# kernel files "):
+                cur["files"] = line.split()[5]
+            elif line.startswith("# nvrtc library "):
+                cur["nvrtc"] = " ".join(line.split()[3:8])
+            elif line.startswith("# kernel source sha256 "):
+                cur.setdefault("source", set()).add(line.split()[4] + " ptx " + line.split()[7])
+            elif line.startswith("selftest passed"):
+                cur["tested"] = True
+            elif line.startswith("result "):
+                cur["results"] += 1
+        for b in keys.get(fn, []):
+            print("%s commit %s binary %s wrapper %s kernel_files %s nvrtc %s selftest %s results %d" % (fn, b.get("commit"), b.get("binary"), b.get("wrapper"), b.get("files"), b.get("nvrtc"), "passed" if b.get("tested") else "missing", b["results"]))
+            for s in sorted(b.get("source", [])):
+                print("  kernel source %s" % s)
+
+
+def common(p):
+    p.add_argument("--profile", choices=sorted(PROFILES), default="desktop")
+    p.add_argument("--set", action="append")
+    p.add_argument("--conf")
+    p.add_argument("--paired", action="store_true")
+    p.add_argument("--verbose", action="store_true")
+    p.add_argument("--no-mirror", action="store_true")
+    p.add_argument("--nvrtc")
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv and argv[0].startswith("--"):
+        argv = ["run"] + argv
+    cli = argparse.ArgumentParser(allow_abbrev=False)
+    sub = cli.add_subparsers(dest="action", required=True)
+    j = sub.add_parser("jobs", allow_abbrev=False)
+    j.add_argument("-n", type=int, required=True)
+    j.add_argument("-m")
+    j.add_argument("-k", type=int, default=45)
+    j.add_argument("-r", default="0:1")
+    r = sub.add_parser("run", allow_abbrev=False)
+    r.add_argument("--jobs-in", required=True)
+    r.add_argument("--ids")
+    r.add_argument("-o", required=True)
+    r.add_argument("--prof", action="store_true")
+    r.add_argument("--no-selftest", action="store_true")
+    r.add_argument("--mods-per-process", type=int, default=4)
+    r.add_argument("--tests-board", type=int, default=0)
+    common(r)
+    b = sub.add_parser("board", allow_abbrev=False)
+    b.add_argument("--width", type=int, required=True)
+    b.add_argument("--height", type=int)
+    b.add_argument("--mod", type=int, required=True)
+    b.add_argument("--sliced", action="store_true")
+    b.add_argument("--plain", action="store_true")
+    b.add_argument("--face", type=int, nargs=2)
+    common(b)
+    q = sub.add_parser("plan", allow_abbrev=False)
+    q.add_argument("-n", type=int, required=True)
+    q.add_argument("--mod", type=int, default=65521)
+    q.add_argument("--parts")
+    q.add_argument("--detail", action="store_true")
+    common(q)
+    u = sub.add_parser("audit", allow_abbrev=False)
+    u.add_argument("files", nargs="+")
+    a = cli.parse_args(argv)
+    a.profile_default = "--profile" not in argv
+    if a.action == "jobs":
+        cmd_jobs(a)
+    elif a.action == "run":
+        cmd_run(a)
+    elif a.action == "board":
+        cmd_board(a)
+    elif a.action == "plan":
+        cmd_plan(a)
+    else:
+        cmd_audit(a)
+
+
+if __name__ == "__main__":
+    main()
